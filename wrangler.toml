@@ -1,0 +1,20 @@
+name = "colab-pool-mcp"
+main = "src/index.ts"
+compatibility_date = "2025-04-01"
+compatibility_flags = ["nodejs_compat"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "colab-pool-db"
+database_id = "YOUR_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+[triggers]
+crons = ["*/2 * * * *"]
+
+[vars]
+COLAB_PROVIDER = "real"
+ENABLE_DEMO_SEED = "false"
+DEFAULT_COOLDOWN_MINUTES = "10"
+HTTP_503_RETRY_DELAY_MS = "1500"
+PUBLIC_BASE_URL = "https://colab-pool-mcp.<your-subdomain>.workers.dev"

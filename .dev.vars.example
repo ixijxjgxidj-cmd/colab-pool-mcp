@@ -1,0 +1,37 @@
+# Local development secrets (copy to .dev.vars; never commit .dev.vars)
+# In production, set these via `npx wrangler secret put <NAME>`
+
+# --- Required Secrets ---
+# Master key for HKDF-SHA256 + AES-256-GCM Account/Drive Vault (min 16 chars; recommend >= 32 bytes random)
+VAULT_MASTER_KEY=dev-master-key-change-me-32-bytes-minimum-entropy-0001
+# Standard Bearer token for MCP agents (ordinary pool/exec/files/drive operations)
+MCP_API_KEY=dev-mcp-api-key-change-me
+# Privileged Bearer token for Web Dashboard & admin operations (account/drive/force-terminate)
+ADMIN_TOKEN=dev-admin-token-change-me
+
+# --- Runtime Modes ---
+COLAB_PROVIDER=mock
+ENABLE_DEMO_SEED=true
+DEFAULT_COOLDOWN_MINUTES=10
+HTTP_503_RETRY_DELAY_MS=1500
+PUBLIC_BASE_URL=http://127.0.0.1:8787
+
+# --- Optional: Google OAuth2 Client for Web Callback Onboarding (Accounts & Drives) ---
+# Authorized redirect URI: <PUBLIC_BASE_URL>/api/oauth/google/callback
+GOOGLE_OAUTH_CLIENT_ID=
+GOOGLE_OAUTH_CLIENT_SECRET=
+
+# --- Optional: Public Desktop/CLI OAuth Client for Copy-Link Colab Onboarding ---
+# Redirect URI: https://sdk.cloud.google.com/applicationdefaultauthcode.html
+COLAB_PUBLIC_OAUTH_CLIENT_ID=
+COLAB_PUBLIC_OAUTH_CLIENT_SECRET=
+
+# --- Optional: Google Cloud SDK OAuth Client for Zero-PowerShell Drive Onboarding ---
+# Redirect URI: https://sdk.cloud.google.com/authcode.html
+GCLOUD_SDK_OAUTH_CLIENT_ID=
+GCLOUD_SDK_OAUTH_CLIENT_SECRET=
+
+# --- Optional: Dedicated Rclone Loopback OAuth Client for Google Drive Onboarding ---
+# Redirect URI: http://127.0.0.1:53682/
+RCLONE_OAUTH_CLIENT_ID=
+RCLONE_OAUTH_CLIENT_SECRET=

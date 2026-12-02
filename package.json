@@ -1,0 +1,29 @@
+{
+  "name": "colab-pool-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Multi-account Google Colab cluster management control plane, remote MCP Server, Rclone Drive Hub, Web dashboard, and CLI",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ixijxjgxidj-cmd/colab-pool-mcp.git"
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "dev:demo": "wrangler dev --var COLAB_PROVIDER:mock --var ENABLE_DEMO_SEED:true --port 8787",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "db:migrate:local": "wrangler d1 migrations apply colab-pool-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply colab-pool-db --remote"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261123.1",
+    "miniflare": "^4.20250401.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1",
+    "wrangler": "^4.122.0"
+  }
+}
