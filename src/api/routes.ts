@@ -1476,7 +1476,7 @@ async function handleGoogleOAuthCallback(
   const errParam = url.searchParams.get("error");
 
   const renderPage = (title: string, detail: string, ok: boolean) =>
-    renderOAuthResultPage(title, detail, ok, "COLAB ACCOUNT · VAULT RECEIPT");
+    renderOAuthResultPage(title, detail, ok, "账号授权");
 
   if (errParam) {
     if (stateSessionId) {
@@ -1712,7 +1712,7 @@ async function handleDriveOAuthCallback(
   const errParam = url.searchParams.get("error");
 
   const renderPage = (title: string, detail: string, ok: boolean) =>
-    renderOAuthResultPage(title, detail, ok, "RCLONE DRIVE · VAULT RECEIPT");
+    renderOAuthResultPage(title, detail, ok, "网盘授权");
 
   if (errParam) {
     if (stateSessionId) {

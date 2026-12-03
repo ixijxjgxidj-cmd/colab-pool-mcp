@@ -436,8 +436,17 @@ describe("Rclone Multi-Drive Hub (RO/RW enforcement, notes, per-drive HKDF isola
     const html = await htmlResp.text();
     expect(html).toContain("addDriveModal");
     expect(html).toContain("driveOauthGenerateBtn");
-    expect(html).toContain("Rclone 网盘池");
-    expect(html).toContain("drive_access_logs");
+    expect(html).toContain("Rclone 网盘");
+    expect(html).toContain("driveLogsBody");
+    expect(html).toContain('data-main-tab="drives"');
+    expect(html).toContain('data-audit-tab="drive-logs"');
+    expect(html).not.toContain("drive_access_logs");
+    expect(html).not.toContain("dispatch_events");
+    expect(html).not.toContain("ccu_snapshots");
+    expect(html).not.toContain("RISO CONTROL EDITION");
+    expect(html).not.toContain("PRESS PASS");
+    expect(html).not.toContain("PLATE 01");
+    expect(html).not.toContain("SECTION 01");
   });
 
   it("supports rclone-only Drive OAuth (web_callback & rclone_loopback), fetches email via Drive API without cloud-platform scope, and refuses Colab public client fallback", async () => {

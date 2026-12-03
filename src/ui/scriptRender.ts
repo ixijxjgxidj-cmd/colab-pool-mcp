@@ -2,22 +2,85 @@ export const DASHBOARD_SCRIPT_RENDER = String.raw`
     const TOKEN_KEY = "colab_pool_admin_token";
     const THEME_KEY = "colab_pool_theme";
     let currentData = null;
+    let authState = "unauthenticated";
+    let activeMainTab = "accounts";
+    let activeAuditTab = "drive-logs";
     let activeLaneFilter = "all";
     let laneSearchQuery = "";
+    let loadSeq = 0;
+    let refreshTimer = null;
     let toastTimer = null;
 
     function getToken() {
       return localStorage.getItem(TOKEN_KEY) || "";
     }
 
+    function closeAllModals() {
+      for (const id of ["editModal", "addModal", "addDriveModal", "editDriveModal"]) {
+        const dlg = document.getElementById(id);
+        if (dlg && dlg.open) dlg.close();
+      }
+      if (typeof hideFloatingTooltip === "function") hideFloatingTooltip();
+    }
+
+    function setAuthState(nextState) {
+      authState = nextState;
+      document.body.setAttribute(
+        "data-auth",
+        nextState === "authenticated" ? "authenticated" : "unauthenticated",
+      );
+      const submitBtn = document.getElementById("saveTokenBtn");
+      if (submitBtn) {
+        submitBtn.disabled = nextState === "connecting";
+        submitBtn.textContent = nextState === "connecting" ? "连接中..." : "连接控制台";
+      }
+    }
+
+    function setLoginError(msg) {
+      const el = document.getElementById("loginError");
+      if (!el) return;
+      el.textContent = msg || "";
+    }
+
+    function startAutoRefresh() {
+      if (refreshTimer) return;
+      refreshTimer = setInterval(() => {
+        if (authState === "authenticated" && getToken()) {
+          loadAll();
+        }
+      }, 15000);
+    }
+
+    function stopAutoRefresh() {
+      if (refreshTimer) {
+        clearInterval(refreshTimer);
+        refreshTimer = null;
+      }
+    }
+
     function toast(msg) {
       const el = document.getElementById("toast");
       if (!el) return;
       el.textContent = msg;
-      el.style.display = "block";
+      try {
+        if (typeof el.showPopover === "function") {
+          if (el.matches(":popover-open")) el.hidePopover();
+          el.showPopover();
+        }
+      } catch {
+        // fallback below
+      }
+      el.classList.add("visible");
       if (toastTimer) clearTimeout(toastTimer);
       toastTimer = setTimeout(() => {
-        el.style.display = "none";
+        el.classList.remove("visible");
+        try {
+          if (typeof el.hidePopover === "function" && el.matches(":popover-open")) {
+            el.hidePopover();
+          }
+        } catch {
+          // ignore
+        }
       }, 3400);
     }
 
@@ -44,122 +107,202 @@ export const DASHBOARD_SCRIPT_RENDER = String.raw`
       if (!text) return;
       try {
         await navigator.clipboard.writeText(text);
-        toast("已复制" + (label ? " " + label : "") + ": " + text);
+        toast("已复制" + (label ? " " + label : ""));
       } catch {
+        const container = document.querySelector("dialog[open]") || document.body;
         const ta = document.createElement("textarea");
         ta.value = text;
         ta.style.position = "fixed";
         ta.style.opacity = "0";
-        document.body.appendChild(ta);
+        container.appendChild(ta);
+        ta.focus();
         ta.select();
         document.execCommand("copy");
-        document.body.removeChild(ta);
+        container.removeChild(ta);
         toast("已复制" + (label ? " " + label : ""));
       }
     };
 
     async function apiFetch(path, opts = {}) {
       const headers = new Headers(opts.headers || {});
-      const token = getToken();
+      const token = opts.tokenOverride !== undefined ? opts.tokenOverride : getToken();
       if (token) headers.set("Authorization", "Bearer " + token);
       if (opts.body && !headers.has("Content-Type")) {
         headers.set("Content-Type", "application/json");
       }
-      const res = await fetch(path, { ...opts, headers });
+      const fetchOpts = { ...opts, headers };
+      delete fetchOpts.tokenOverride;
+      const res = await fetch(path, fetchOpts);
       const json = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(json.error || ("HTTP " + res.status));
+      if (!res.ok) {
+        const err = new Error(json.error || ("HTTP " + res.status));
+        err.status = res.status;
+        throw err;
+      }
       return json;
     }
 
-    async function loadAll() {
-      const health = await fetch("/api/health").then((r) => r.json()).catch(() => ({}));
-      updateOauthModeIndicator(health);
-      const badge = document.getElementById("providerBadge");
-      if (badge) {
-        badge.textContent = health.provider_mode === "mock" ? "MOCK DEMO MODE" : "REAL COLAB API";
-        badge.className = "pill " + (health.provider_mode === "mock" ? "warn" : "healthy");
-      }
-
-      if (!getToken()) {
-        const authEl = document.getElementById("authStatus");
-        if (authEl) {
-          authEl.textContent = "请输入 Token";
-          authEl.className = "pill warn";
-        }
-        renderUnauthenticatedPlaceholders();
-        return;
-      }
-
-      try {
-        const [pool, eventsRes, snapsRes, driveLogsRes] = await Promise.all([
-          apiFetch("/api/pool"),
-          apiFetch("/api/dispatch-events?limit=20"),
-          apiFetch("/api/ccu-snapshots?limit=25"),
-          apiFetch("/api/drive-logs?limit=25"),
-        ]);
-        currentData = pool;
-        const authEl = document.getElementById("authStatus");
-        if (authEl) {
-          authEl.textContent = "已认证";
-          authEl.className = "pill healthy";
-        }
-        document.querySelector(".auth-bar")?.classList.remove("need-token");
-        renderPool(pool);
-        renderDrives(pool.drives || []);
-        renderDriveLogs(driveLogsRes.logs || []);
-        renderEvents(eventsRes.events || []);
-        renderSnapshots(snapsRes.snapshots || []);
-        const updatedEl = document.getElementById("lastUpdated");
-        if (updatedEl) {
-          updatedEl.textContent = "最近刷新: " + new Date().toLocaleTimeString();
-        }
-      } catch (err) {
-        const authEl = document.getElementById("authStatus");
-        if (authEl) {
-          authEl.textContent = "认证失败";
-          authEl.className = "pill danger";
-        }
-        toast("加载失败: " + err.message);
+    function setActiveMainTab(tab) {
+      activeMainTab = tab;
+      document.querySelectorAll(".main-tab[data-main-tab]").forEach((btn) => {
+        const isActive = btn.getAttribute("data-main-tab") === tab;
+        btn.classList.toggle("active", isActive);
+        btn.setAttribute("aria-selected", isActive ? "true" : "false");
+        btn.setAttribute("tabindex", isActive ? "0" : "-1");
+      });
+      const panels = {
+        accounts: "tabPanelAccounts",
+        drives: "tabPanelDrives",
+        audit: "tabPanelAudit",
+      };
+      for (const [k, id] of Object.entries(panels)) {
+        const el = document.getElementById(id);
+        if (el) el.hidden = k !== tab;
       }
     }
 
-    function renderUnauthenticatedPlaceholders() {
-      const lanes = document.getElementById("lanesGrid");
-      if (lanes && !currentData) {
-        lanes.innerHTML =
-          '<div class="empty-slot" style="grid-column:1/-1;">请在上方 <strong>PRESS PASS</strong> 鉴权栏粘贴 <code>ADMIN_TOKEN</code> 并点击「连接」，解锁多账号算力泳道与实时槽位视图。</div>';
+    function setActiveAuditTab(sub) {
+      activeAuditTab = sub;
+      document.querySelectorAll(".sub-tab[data-audit-tab]").forEach((btn) => {
+        const isActive = btn.getAttribute("data-audit-tab") === sub;
+        btn.classList.toggle("active", isActive);
+        btn.setAttribute("aria-selected", isActive ? "true" : "false");
+        btn.setAttribute("tabindex", isActive ? "0" : "-1");
+      });
+      const panes = {
+        "drive-logs": "auditPaneDriveLogs",
+        "dispatch-events": "auditPaneDispatchEvents",
+        "ccu-snapshots": "auditPaneCcuSnapshots",
+      };
+      for (const [k, id] of Object.entries(panes)) {
+        const el = document.getElementById(id);
+        if (el) el.hidden = k !== sub;
       }
-      const drives = document.getElementById("drivesGrid");
-      if (drives && !currentData) {
-        drives.innerHTML =
-          '<div class="empty-slot" style="grid-column:1/-1;">连接 <code>ADMIN_TOKEN</code> 后展示加密托管的 Rclone 网盘池与 RO/RW 权限状态。</div>';
+    }
+
+    async function loadAll(opts = {}) {
+      const mySeq = ++loadSeq;
+      const candidateToken = opts.candidateToken !== undefined ? opts.candidateToken : getToken();
+      const fromLogin = !!opts.fromLogin;
+
+      let healthOk = false;
+      let health = {};
+      try {
+        const healthRes = await fetch("/api/health");
+        if (healthRes.ok) {
+          health = await healthRes.json().catch(() => ({}));
+          healthOk = true;
+        }
+      } catch {
+        healthOk = false;
+      }
+      if (mySeq !== loadSeq) return;
+      updateOauthModeIndicator(health);
+      const badge = document.getElementById("providerBadge");
+      if (badge) {
+        if (!healthOk) {
+          badge.textContent = "连接异常";
+          badge.className = "pill danger";
+        } else {
+          const isMock = health.provider_mode === "mock";
+          badge.textContent = isMock ? "演示模式" : "正式环境";
+          badge.className = "pill " + (isMock ? "warn" : "healthy");
+        }
+      }
+
+      if (!candidateToken) {
+        stopAutoRefresh();
+        currentData = null;
+        setAuthState("unauthenticated");
+        return;
+      }
+
+      if (authState !== "authenticated") {
+        setAuthState("connecting");
+      }
+
+      try {
+        const fetchArg = { tokenOverride: candidateToken };
+        const [pool, eventsRes, snapsRes, driveLogsRes] = await Promise.all([
+          apiFetch("/api/pool", fetchArg),
+          apiFetch("/api/dispatch-events?limit=20", fetchArg),
+          apiFetch("/api/ccu-snapshots?limit=25", fetchArg),
+          apiFetch("/api/drive-logs?limit=25", fetchArg),
+        ]);
+        if (mySeq !== loadSeq) return;
+
+        localStorage.setItem(TOKEN_KEY, candidateToken);
+        currentData = pool;
+        setLoginError("");
+        setAuthState("authenticated");
+        startAutoRefresh();
+
+        renderPool(pool);
+        renderDrives(pool.drives || []);
+        const driveLogs = driveLogsRes.logs || [];
+        const events = eventsRes.events || [];
+        const snapshots = snapsRes.snapshots || [];
+        renderDriveLogs(driveLogs);
+        renderEvents(events);
+        renderSnapshots(snapshots);
+
+        const tabAuditCount = document.getElementById("tabAuditCount");
+        if (tabAuditCount) {
+          tabAuditCount.textContent = String(driveLogs.length + events.length + snapshots.length);
+        }
+        const updatedEl = document.getElementById("lastUpdated");
+        if (updatedEl) {
+          updatedEl.textContent = "更新于 " + new Date().toLocaleTimeString();
+        }
+      } catch (err) {
+        if (mySeq !== loadSeq) return;
+        const isAuthErr = err.status === 401 || err.status === 403;
+        if (isAuthErr || authState !== "authenticated") {
+          stopAutoRefresh();
+          if (typeof resetAccountOauthState === "function") {
+            resetAccountOauthState({ clearBatch: true });
+          }
+          if (typeof resetDriveOauthState === "function") {
+            resetDriveOauthState({ clearBatch: true });
+          }
+          closeAllModals();
+          if (isAuthErr) localStorage.removeItem(TOKEN_KEY);
+          currentData = null;
+          setAuthState("unauthenticated");
+          const msg = isAuthErr
+            ? "令牌无效或权限不足，请检查后重试"
+            : ("连接失败：" + err.message);
+          setLoginError(msg);
+          if (fromLogin) {
+            const inp = document.getElementById("tokenInput");
+            if (inp) inp.focus();
+          }
+        } else {
+          toast("刷新失败：" + err.message);
+        }
       }
     }
 
     function requireTokenOrPrompt(actionLabel) {
-      if (getToken()) return true;
-      const bar = document.querySelector(".auth-bar");
+      if (authState === "authenticated" && getToken()) return true;
+      setAuthState("unauthenticated");
       const inp = document.getElementById("tokenInput");
-      if (bar) bar.classList.add("need-token");
-      if (inp) {
-        inp.focus();
-        inp.scrollIntoView({ behavior: "smooth", block: "center" });
-      }
-      toast("请先在顶部鉴权栏粘贴 ADMIN_TOKEN 并点击「连接」，再执行" + actionLabel);
+      if (inp) inp.focus();
+      toast("请先输入管理员 Token 连接，再执行" + actionLabel);
       return false;
     }
 
-    function populateAccountSelect(selectId, selectedAccountId) {
+    function populateAccountSelect(selectId, selectedAccountId, emptyLabel) {
       const sel = document.getElementById(selectId);
       if (!sel) return;
       const accounts = currentData?.accounts || [];
       sel.innerHTML =
-        '<option value="">不绑定特定账号（独立外部网盘）</option>' +
+        '<option value="">' + esc(emptyLabel || "不绑定（独立网盘）") + "</option>" +
         accounts
           .map(
             (a) =>
               '<option value="' + esc(a.account_id) + '">' +
-              esc(a.label) + " (" + esc(a.email) + " · " + esc(a.tier.toUpperCase()) + ")" +
+              esc(a.label) + " (" + esc(a.email) + " · " + esc(a.tier === "paid" ? "Paid" : "Free") + ")" +
               "</option>",
           )
           .join("");
@@ -167,7 +310,7 @@ export const DASHBOARD_SCRIPT_RENDER = String.raw`
     }
 
     function purposeLabel(p) {
-      return { archive: "备份归档", transit: "数据中转", dataset: "数据集", general: "通用" }[p] || p;
+      return { archive: "归档", transit: "中转", dataset: "数据集", general: "通用" }[p] || p;
     }
 
     function matchesLaneFilter(a) {
@@ -194,7 +337,6 @@ export const DASHBOARD_SCRIPT_RENDER = String.raw`
         const hay = [
           a.label,
           a.email,
-          a.auth_provider,
           a.tier,
           ...(a.instances || []).flatMap((i) => [
             i.session_name,
@@ -220,7 +362,9 @@ export const DASHBOARD_SCRIPT_RENDER = String.raw`
       const inp = document.getElementById("laneSearchInput");
       if (inp) inp.value = "";
       document.querySelectorAll(".filter-chip[data-lane-filter]").forEach((btn) => {
-        btn.classList.toggle("active", btn.getAttribute("data-lane-filter") === "all");
+        const isAll = btn.getAttribute("data-lane-filter") === "all";
+        btn.classList.toggle("active", isAll);
+        btn.setAttribute("aria-pressed", isAll ? "true" : "false");
       });
       if (currentData) renderLanes(currentData.accounts || []);
     };
@@ -229,45 +373,47 @@ export const DASHBOARD_SCRIPT_RENDER = String.raw`
       const s = pool.summary;
       document.getElementById("kpiAccounts").textContent = s.total_accounts;
       document.getElementById("kpiAccountsSub").textContent =
-        "Free: " + s.free_accounts + " · Paid: " + s.paid_accounts;
+        "Free " + s.free_accounts + " · Paid " + s.paid_accounts;
       document.getElementById("kpiCcu").textContent = Number(s.total_ccu_balance || 0).toFixed(2);
       document.getElementById("kpiInstances").textContent =
         s.active_cpu_instances + " CPU / " + s.active_gpu_instances + " GPU";
       document.getElementById("kpiInstancesSub").textContent =
-        "Idle 告警: " + s.idle_warning_instances + " · 外部未登记: " + s.orphaned_instances;
+        "空闲告警 " + s.idle_warning_instances + " · 外部实例 " + s.orphaned_instances;
       document.getElementById("kpiDrives").textContent = s.total_drives ?? 0;
       document.getElementById("kpiDrivesSub").textContent =
-        "只读 RO: " + (s.ro_drives ?? 0) + " · 可读写 RW: " + (s.rw_drives ?? 0);
+        "RO " + (s.ro_drives ?? 0) + " · RW " + (s.rw_drives ?? 0);
+
+      const tabAccountsCount = document.getElementById("tabAccountsCount");
+      if (tabAccountsCount) tabAccountsCount.textContent = String((pool.accounts || []).length);
+      const tabDrivesCount = document.getElementById("tabDrivesCount");
+      if (tabDrivesCount) tabDrivesCount.textContent = String((pool.drives || []).length);
 
       const cb = document.getElementById("paidFallbackToggle");
-      cb.checked = !!pool.settings.small_task_allow_paid_fallback;
-      document.getElementById("paidFallbackLabel").textContent = cb.checked
-        ? "已开启（Free 满载溢出 Paid CPU）"
-        : "已关闭（Free 满载即报错）";
+      if (cb) cb.checked = !!pool.settings.small_task_allow_paid_fallback;
 
       const banner = document.getElementById("orphanBanner");
       const orphanList = document.getElementById("orphanList");
       if (pool.orphans && pool.orphans.length > 0) {
-        banner.classList.add("visible");
+        banner.hidden = false;
         orphanList.innerHTML = pool.orphans
           .map(
             (o) =>
               '<div class="orphan-row">' +
               "<div>" +
               "<strong>" + esc(o.account_label) + "</strong> (" + esc(o.account_email) + ") · " +
-              '<code class="copy-code" title="点击复制 Endpoint ID" onclick="copyText(\'' + esc(o.endpoint_id) + '\', \'Endpoint ID\')">' + esc(o.endpoint_id) + "</code> · " +
+              '<button type="button" class="copy-code" title="点击复制 Endpoint ID" data-copy="' + esc(o.endpoint_id) + '" data-copy-label="Endpoint ID"><code>' + esc(o.endpoint_id) + "</code></button> · " +
               '<span class="pill danger">' + esc(o.hardware_type.toUpperCase()) + "</span>" +
-              '<span style="color:var(--muted);margin-left:6px;">发现于 ' + relTime(o.claimed_at) + "</span>" +
+              '<span style="color:var(--muted);margin-left:6px;">' + relTime(o.claimed_at) + "</span>" +
               "</div>" +
               '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
-              '<button class="sm" onclick="adoptInstance(\'' + esc(o.instance_id) + '\')">认领归属</button>' +
-              '<button class="danger sm" onclick="forceKill(\'' + esc(o.instance_id) + '\')">一键强杀释放</button>' +
+              '<button type="button" class="sm" data-action="adopt" data-id="' + esc(o.instance_id) + '">认领归属</button>' +
+              '<button type="button" class="danger sm" data-action="force-kill" data-id="' + esc(o.instance_id) + '">强制释放</button>' +
               "</div>" +
               "</div>",
           )
           .join("");
       } else {
-        banner.classList.remove("visible");
+        banner.hidden = true;
         orphanList.innerHTML = "";
       }
 
@@ -279,15 +425,15 @@ export const DASHBOARD_SCRIPT_RENDER = String.raw`
       if (!lanes) return;
       if (!accounts.length) {
         lanes.innerHTML =
-          '<div class="empty-slot" style="grid-column:1/-1;">暂无账号，请点击右上角「+ 导入 Google 账号」或使用 CLI 导入。</div>';
+          '<div class="empty-slot" style="grid-column:1/-1;">暂无账号，点击右上角「+ 导入账号」添加。</div>';
         return;
       }
 
       const filtered = accounts.filter(matchesLaneFilter);
       if (!filtered.length) {
         lanes.innerHTML =
-          '<div class="empty-slot" style="grid-column:1/-1;">未找到匹配当前筛选条件的账号泳道 · ' +
-          '<button type="button" class="sm" style="margin-left:6px;" onclick="resetLaneFilters()">重置筛选</button></div>';
+          '<div class="empty-slot" style="grid-column:1/-1;">无匹配账号 · ' +
+          '<button type="button" class="sm" style="margin-left:6px;" data-action="reset-filters">重置筛选</button></div>';
         return;
       }
 
@@ -295,20 +441,18 @@ export const DASHBOARD_SCRIPT_RENDER = String.raw`
         .map((a) => {
           const tierBadge =
             a.tier === "paid"
-              ? '<span class="pill paid">PAID</span>'
-              : '<span class="pill free">FREE</span>';
-          const healthBadge =
-            a.token_health === "healthy"
-              ? '<span class="pill healthy">Token 正常</span>'
-              : '<span class="pill danger">Token ' + esc(a.token_health) + "</span>";
-          const vaultBadge =
-            a.vault_isolation === "v2-hkdf-isolated"
-              ? '<span class="pill" title="基于 account_id + 随机盐的 HKDF-SHA256 独立派生密钥">独立密钥 v2</span>'
-              : '<span class="pill warn">兼容密钥 v1</span>';
-          const cdBadges = [
+              ? '<span class="pill paid">Paid</span>'
+              : '<span class="pill free">Free</span>';
+          const statusBadges = [
+            a.token_health !== "healthy"
+              ? '<span class="pill danger">Token 异常</span>'
+              : "",
+            a.vault_isolation && a.vault_isolation !== "v2-hkdf-isolated"
+              ? '<span class="pill warn">旧版密钥</span>'
+              : "",
             !a.enabled ? '<span class="pill danger">已停用</span>' : "",
-            a.cpu_in_cooldown ? '<span class="pill warn">CPU 冷却中</span>' : "",
-            a.gpu_in_cooldown ? '<span class="pill warn">GPU 冷却中</span>' : "",
+            a.cpu_in_cooldown ? '<span class="pill warn">CPU 冷却</span>' : "",
+            a.gpu_in_cooldown ? '<span class="pill warn">GPU 冷却</span>' : "",
           ]
             .filter(Boolean)
             .join(" ");
@@ -334,20 +478,20 @@ export const DASHBOARD_SCRIPT_RENDER = String.raw`
                     "<div>" +
                     '<span class="pill ' + pillCls + '">' + esc(inst.hardware_type.toUpperCase()) + "</span>" +
                     '<strong style="margin-left:6px;">' + esc(inst.session_name) + "</strong>" +
-                    '<code class="copy-code" style="margin-left:6px;color:var(--muted);" title="点击复制 Endpoint ID" onclick="copyText(\'' + esc(inst.endpoint_id) + '\', \'Endpoint ID\')">' + esc(inst.endpoint_id) + "</code>" +
+                    '<button type="button" class="copy-code" style="margin-left:6px;" title="点击复制 Endpoint ID" data-copy="' + esc(inst.endpoint_id) + '" data-copy-label="Endpoint ID"><code>' + esc(inst.endpoint_id) + "</code></button>" +
                     "</div>" +
                     '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
                     (inst.state === "orphaned"
-                      ? '<button class="sm" onclick="adoptInstance(\'' + esc(inst.instance_id) + '\')">认领归属</button>'
+                      ? '<button type="button" class="sm" data-action="adopt" data-id="' + esc(inst.instance_id) + '">认领归属</button>'
                       : "") +
-                    '<button class="danger sm" onclick="forceKill(\'' + esc(inst.instance_id) + '\')">强制释放</button>' +
+                    '<button type="button" class="danger sm" data-action="force-kill" data-id="' + esc(inst.instance_id) + '">强制释放</button>' +
                     "</div>" +
                     "</div>" +
                     '<div class="inst-meta">' +
-                    "<span>Agent: <strong>" + esc(inst.owner_agent || "外部未登记（非 MCP 启动）") + "</strong></span>" +
-                    (inst.owner_thread_id ? "<span>Thread: <code>" + esc(inst.owner_thread_id) + "</code></span>" : "") +
-                    "<span>已运行: " + relTime(inst.claimed_at) + "</span>" +
-                    "<span>心跳: " + relTime(inst.last_heartbeat_at) + "</span>" +
+                    "<span><strong>" + esc(inst.owner_agent || "外部实例") + "</strong></span>" +
+                    (inst.owner_thread_id ? "<span><code>" + esc(inst.owner_thread_id) + "</code></span>" : "") +
+                    "<span>运行 " + relTime(inst.claimed_at) + "</span>" +
+                    "<span>心跳 " + relTime(inst.last_heartbeat_at) + "</span>" +
                     "</div>" +
                     '<div class="inst-task">' + esc(inst.task_title || "-") + "</div>" +
                     (inst.task_progress ? '<div class="inst-prog">' + esc(inst.task_progress) + "</div>" : "") +
@@ -355,46 +499,47 @@ export const DASHBOARD_SCRIPT_RENDER = String.raw`
                   );
                 })
                 .join("")
-            : '<div class="empty-slot">当前无运行中实例 · 槽位空闲待命</div>';
+            : '<div class="empty-slot">空闲</div>';
 
           const linkedDrivesHtml =
             a.drives && a.drives.length
               ? '<div class="lane-drives">' +
-                '<div style="font-size:11.5px;color:var(--muted);font-weight:600;">关联 Rclone 网盘（经 MCP 鉴权访问）：</div>' +
+                '<div class="lane-drives-head">关联网盘</div>' +
                 a.drives
                   .map(
                     (d) =>
                       '<div class="lane-drive-chip">' +
                       "<div>" +
-                      '<span class="pill ' + (d.access_mode === "rw" ? "healthy" : "warn") + '">' +
-                      (d.access_mode === "rw" ? "可读写 RW" : "只读 RO") +
+                      '<span class="pill ' + (d.access_mode === "rw" ? "rw" : "ro") + '">' +
+                      (d.access_mode === "rw" ? "RW" : "RO") +
                       "</span>" +
                       '<strong style="margin-left:6px;">' + esc(d.label) + "</strong>" +
-                      '<code class="copy-code" style="margin-left:6px;color:var(--muted);" title="点击复制 Remote 名称" onclick="copyText(\'' + esc(d.name) + ':\', \'Remote\')">' + esc(d.name) + ":</code>" +
-                      (d.notes ? '<div style="color:var(--muted);margin-top:3px;">备注: ' + esc(d.notes) + "</div>" : "") +
+                      '<button type="button" class="copy-code" style="margin-left:6px;" title="点击复制 Remote 名称" data-copy="' + esc(d.name + ":") + '" data-copy-label="Remote"><code>' + esc(d.name) + ":</code></button>" +
+                      (d.notes ? '<div style="color:var(--muted);margin-top:2px;">' + esc(d.notes) + "</div>" : "") +
                       "</div>" +
-                      '<button class="sm" onclick="openEditDrive(\'' + esc(d.drive_id) + '\')">权限/备注</button>' +
+                      '<button type="button" class="sm" data-action="edit-drive" data-id="' + esc(d.drive_id) + '">编辑</button>' +
                       "</div>",
                   )
                   .join("") +
                 "</div>"
               : "";
 
-          const laneCls =
-            "lane tier-" + (a.tier === "paid" ? "paid" : "free") + (a.enabled ? "" : " disabled");
+          const laneCls = "lane" + (a.enabled ? "" : " disabled");
 
           return (
             '<article class="' + laneCls + '">' +
             '<div class="lane-top">' +
-            "<div>" +
-            '<div class="lane-title">' + esc(a.label) + " " + tierBadge + " " + healthBadge + " " + vaultBadge + (cdBadges ? " " + cdBadges : "") + "</div>" +
-            '<div class="lane-email">' + esc(a.email) + " · 优先级 #" + a.priority + " · " + esc(a.auth_provider) + "</div>" +
+            '<div class="lane-top-info">' +
+            '<div class="lane-title">' + esc(a.label) + " " + tierBadge + (statusBadges ? " " + statusBadges : "") + "</div>" +
+            '<div class="lane-email">' + esc(a.email) + " · #" + a.priority + "</div>" +
             "</div>" +
-            '<button class="sm" onclick="openEdit(\'' + esc(a.account_id) + '\')">编辑</button>' +
+            '<div class="lane-top-actions">' +
+            '<button type="button" class="sm" data-action="edit-account" data-id="' + esc(a.account_id) + '">编辑</button>' +
+            "</div>" +
             "</div>" +
             '<div class="lane-metrics">' +
             "<div>" +
-            '<div class="metric-k">CCU 余额 / 底线</div>' +
+            '<div class="metric-k">CCU / 底线</div>' +
             '<div class="metric-v">' + Number(a.ccu_balance || 0).toFixed(2) + ' <span style="font-size:11px;color:var(--muted)">/ ' + a.ccu_reserve_floor + "</span></div>" +
             '<div class="slot-bar"><div class="slot-bar-fill ' + (ccuNearFloor ? "coral" : "") + '" style="width:' + ccuPct + '%"></div></div>' +
             "</div>" +
@@ -422,50 +567,43 @@ export const DASHBOARD_SCRIPT_RENDER = String.raw`
       if (!grid) return;
       if (!drives.length) {
         grid.innerHTML =
-          '<div class="empty-slot" style="grid-column:1/-1;">暂无 Rclone 网盘，请点击「+ 导入 Rclone 网盘」生成 Google Drive 授权链接或粘贴 rclone.conf 批量导入。</div>';
+          '<div class="empty-slot" style="grid-column:1/-1;">暂无网盘，点击右上角「+ 导入网盘」添加。</div>';
         return;
       }
       grid.innerHTML = drives
         .map((d) => {
           const modeBadge =
             d.access_mode === "rw"
-              ? '<span class="pill healthy">可读写 RW</span>'
-              : '<span class="pill warn">只读 RO</span>';
+              ? '<span class="pill rw">RW</span>'
+              : '<span class="pill ro">RO</span>';
           const purposeBadge = '<span class="pill paid">' + esc(purposeLabel(d.purpose)) + "</span>";
           const statusBadge = d.enabled ? "" : '<span class="pill danger">已禁用</span>';
           const linked = d.account_label
             ? esc(d.account_label) + (d.account_email ? " (" + esc(d.account_email) + ")" : "")
             : d.account_email
               ? esc(d.account_email)
-              : "独立外部网盘";
+              : "独立网盘";
           const nextMode = d.access_mode === "rw" ? "ro" : "rw";
-          const toggleLabel = d.access_mode === "rw" ? "设为只读 RO" : "设为可读写 RW";
+          const toggleLabel = d.access_mode === "rw" ? "切为 RO" : "切为 RW";
           const remoteRaw = d.name + ":" + (d.base_path || "");
-          const cardCls =
-            "drive-card" +
-            (d.access_mode === "ro" ? " mode-ro" : "") +
-            (d.enabled ? "" : " disabled");
+          const cardCls = "drive-card" + (d.enabled ? "" : " disabled");
 
           return (
             '<article class="' + cardCls + '">' +
             '<div class="lane-top">' +
-            "<div>" +
-            '<div class="lane-title">' + esc(d.label) + " " + modeBadge + " " + purposeBadge + ' <span class="pill">' + esc(d.remote_type) + "</span> " + statusBadge + "</div>" +
-            '<div class="lane-email">Remote: <code class="copy-code" title="点击复制 Rclone 远程路径" onclick="copyText(\'' + esc(remoteRaw) + '\', \'Rclone 路径\')">' + esc(remoteRaw) + "</code> · 优先级 #" + d.priority + " · 密钥 " + esc(d.vault_isolation) + "</div>" +
+            '<div class="lane-top-info">' +
+            '<div class="lane-title">' + esc(d.label) + " " + modeBadge + " " + purposeBadge + ' <span class="pill">' + esc(d.remote_type) + "</span>" + (statusBadge ? " " + statusBadge : "") + "</div>" +
+            '<div class="lane-email"><button type="button" class="copy-code" title="点击复制路径" data-copy="' + esc(remoteRaw) + '" data-copy-label="远程路径"><code>' + esc(remoteRaw) + "</code></button> · #" + d.priority + "</div>" +
             "</div>" +
-            '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
-            '<button class="sm" onclick="toggleDriveMode(\'' + esc(d.drive_id) + "', '" + nextMode + '\')">' + toggleLabel + "</button>" +
-            '<button class="sm" onclick="openEditDrive(\'' + esc(d.drive_id) + '\')">编辑</button>' +
-            '<button class="danger sm" onclick="deleteDrive(\'' + esc(d.drive_id) + "', '" + esc(d.label) + '\')">删除</button>' +
+            '<div class="lane-top-actions">' +
+            '<button type="button" class="sm" data-action="toggle-drive-mode" data-id="' + esc(d.drive_id) + '" data-mode="' + nextMode + '">' + toggleLabel + "</button>" +
+            '<button type="button" class="sm" data-action="edit-drive" data-id="' + esc(d.drive_id) + '">编辑</button>' +
+            '<button type="button" class="danger sm" data-action="delete-drive" data-id="' + esc(d.drive_id) + '" data-label="' + esc(d.label) + '">删除</button>' +
             "</div>" +
             "</div>" +
-            '<div style="font-size:12px;color:var(--muted);">' +
-            "关联账号：<strong>" + linked + "</strong> · 配置字段：<code>" + esc((d.config_keys || []).join(", ")) + "</code>" +
-            "</div>" +
-            '<div class="drive-notes">' +
-            (d.notes
-              ? esc(d.notes)
-              : '<span style="color:var(--muted);">（暂无备注，点击「编辑」可补充该网盘的备份/中转用途说明）</span>') +
+            '<div class="drive-meta-row">关联：<strong>' + linked + "</strong></div>" +
+            '<div class="drive-notes' + (d.notes ? "" : " empty") + '">' +
+            (d.notes ? esc(d.notes) : "暂无备注") +
             "</div>" +
             "</article>"
           );
@@ -475,12 +613,12 @@ export const DASHBOARD_SCRIPT_RENDER = String.raw`
 
     function renderDriveLogs(logs) {
       const countEl = document.getElementById("driveLogsCount");
-      if (countEl) countEl.textContent = logs.length + " 条";
+      if (countEl) countEl.textContent = String(logs.length);
       const tb = document.getElementById("driveLogsBody");
       if (!tb) return;
       if (!logs.length) {
         tb.innerHTML =
-          '<tr><td colspan="6" style="color:var(--muted);text-align:center;">暂无网盘访问记录（Colab 通过 MCP colab_drive_request 访问网盘后自动记录）</td></tr>';
+          '<tr><td colspan="6" style="color:var(--muted);text-align:center;">暂无网盘审计记录</td></tr>';
         return;
       }
       tb.innerHTML = logs
@@ -492,11 +630,11 @@ export const DASHBOARD_SCRIPT_RENDER = String.raw`
             (l.instance_id ? '<div style="color:var(--muted)"><code>' + esc(l.instance_id) + "</code></div>" : "") +
             "</td>" +
             "<td><code>" + esc(l.drive_name) + "</code></td>" +
-            "<td><code>" + esc(l.operation) + '</code> <span class="pill ' + (l.requested_mode === "rw" ? "healthy" : "warn") + '">' + esc(l.requested_mode.toUpperCase()) + "</span></td>" +
+            "<td><code>" + esc(l.operation) + '</code> <span class="pill ' + (l.requested_mode === "rw" ? "rw" : "ro") + '">' + esc(l.requested_mode.toUpperCase()) + "</span></td>" +
             "<td>" +
             (l.decision === "allowed"
               ? '<span class="pill healthy">允许</span>'
-              : '<span class="pill danger">拒绝: ' + esc(l.deny_reason || "DENIED") + "</span>") +
+              : '<span class="pill danger" title="' + esc(l.deny_reason || "拒绝") + '">拒绝</span>') +
             "</td>" +
             "<td><code>" + esc(l.target_subpath || "/") + '</code><div style="color:var(--muted)">' + esc(l.purpose_note || "") + "</div></td>" +
             "</tr>",
@@ -506,7 +644,7 @@ export const DASHBOARD_SCRIPT_RENDER = String.raw`
 
     function renderEvents(events) {
       const countEl = document.getElementById("eventsCount");
-      if (countEl) countEl.textContent = events.length + " 条";
+      if (countEl) countEl.textContent = String(events.length);
       const tb = document.getElementById("eventsBody");
       if (!tb) return;
       if (!events.length) {
@@ -528,7 +666,7 @@ export const DASHBOARD_SCRIPT_RENDER = String.raw`
             "<td>" +
             (e.outcome === "assigned"
               ? '<span class="pill healthy">' + esc(e.final_account_label) + "</span>"
-              : '<span class="pill danger">FAILED</span>') +
+              : '<span class="pill danger">失败</span>') +
             "</td>" +
             "</tr>"
           );
@@ -538,12 +676,12 @@ export const DASHBOARD_SCRIPT_RENDER = String.raw`
 
     function renderSnapshots(snaps) {
       const countEl = document.getElementById("snapshotsCount");
-      if (countEl) countEl.textContent = snaps.length + " 条";
+      if (countEl) countEl.textContent = String(snaps.length);
       const tb = document.getElementById("snapshotsBody");
       if (!tb) return;
       if (!snaps.length) {
         tb.innerHTML =
-          '<tr><td colspan="4" style="color:var(--muted);text-align:center;">暂无记录（每次实例释放后自动查询更新一次 CCU）</td></tr>';
+          '<tr><td colspan="4" style="color:var(--muted);text-align:center;">暂无 CCU 结算记录</td></tr>';
         return;
       }
       tb.innerHTML = snaps
@@ -551,7 +689,7 @@ export const DASHBOARD_SCRIPT_RENDER = String.raw`
           (s) =>
             "<tr>" +
             "<td>" + relTime(s.sampled_at) + "</td>" +
-            "<td><strong>" + esc(s.account_label) + '</strong> <span class="pill ' + esc(s.tier) + '">' + esc(s.tier.toUpperCase()) + "</span></td>" +
+            "<td><strong>" + esc(s.account_label) + '</strong> <span class="pill ' + esc(s.tier) + '">' + (s.tier === "paid" ? "Paid" : "Free") + "</span></td>" +
             "<td><strong>" + Number(s.ccu_balance).toFixed(2) + "</strong></td>" +
             "<td>" + s.active_cpu_count + " / " + s.active_gpu_count + " / " + s.orphaned_count + "</td>" +
             "</tr>",
